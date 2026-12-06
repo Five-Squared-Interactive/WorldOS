@@ -1,23 +1,55 @@
 {
-  "author": {
-    "name": "Dylan Baker"
-  },
-  "name": "@fivesquaredinteractive/wos",
-  "description": "World Operating System",
-  "keywords": [
-    "WOS"
-  ],
-  "version": "1.0.0",
-  "main": "wossynchronizationservice.js",
+  "name": "@fivesqd/worldos",
+  "version": "3.0.0",
   "license": "MIT",
-  "dependencies": {
-    "mqtt": "latest",
-    "uuid": "latest"
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "demo": "node examples/floor-demo.mjs",
+    "serve": "node examples/floor-serve.mjs"
   },
-  "engines": {
-    "node": ">=6.0"
+  "devDependencies": {
+    "@types/node": "^22.5.0",
+    "vitest": "^2.0.0",
+    "typescript": "^5.6.0"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "dependencies": {
+    "@fivesqd/veml-parse": "^0.1.0",
+    "@fivesqd/worldsync": "^3.0.0",
+    "aedes": "^1.1.1",
+    "mqtt": "^5.15.2"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./resolve": {
+      "types": "./dist/resolve.d.ts",
+      "import": "./dist/resolve.js"
+    },
+    "./host-process": {
+      "types": "./dist/host-process/index.d.ts",
+      "import": "./dist/host-process/index.js"
+    },
+    "./plugins": {
+      "types": "./dist/host-process/plugins/index.d.ts",
+      "import": "./dist/host-process/plugins/index.js"
+    },
+    "./host-worker": {
+      "types": "./dist/host-worker/index.d.ts",
+      "import": "./dist/host-worker/index.js"
+    }
   },
   "bin": {
-    "wos-synchronization": "./wossynchronizationservice.js"
-  }
+    "worldos": "bin/worldos.mjs"
+  },
+  "files": [
+    "bin",
+    "dist"
+  ]
 }

@@ -1,0 +1,21 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "rootDir": "src"
+  },
+  "include": ["src"],
+  // A Tier 1 surface has to be able to carry its own tests.
+  //
+  // The CI tier-boundary classifier fails any PR that mixes Tier 1 and
+  // Tier 2 paths, and `packages/worldos/src/plugin-api/` is on its Tier 1
+  // list. Tests for that surface under `tests/` would therefore make
+  // every plugin-api PR a "mix", leaving a choice between shipping a
+  // contract with no tests and reaching for the `no-tdd` label, which
+  // CLAUDE.md reserves for docs and chores.
+  //
+  // So tests may sit beside the surface, inside `src/`. They must not be
+  // BUILT: a `.test.ts` in `dist/` would ship test code to consumers and
+  // drag vitest into the published module graph.
+  "exclude": ["src/**/*.test.ts"]
+}
