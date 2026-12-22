@@ -7,7 +7,9 @@
  * underneath. Shared by the broker, the bus client and the runner, so the
  * three cannot disagree about an envelope.
  *
- * Every payload is UTF-8 JSON:
+ * Every payload is UTF-8 JSON, at most MAX_MESSAGE_BYTES long. A byte array
+ * rides inside it as `{ "$bytes": "<base64>" }`.
+ *
  *   a publish   { body }
  *   a request   { id, reply_to, body }
  *   a reply     { id, ok: true, body } | { id, ok: false, error: { code, message } }
@@ -33,50 +35,93 @@ export function clientSegment(username: string): string {
   return username.replace(/:/g, "-");
 }
 
+/** The largest payload the bus carries, envelope included: room for an 8 MiB file as base64. */
+export const MAX_MESSAGE_BYTES = 12 * 1024 * 1024;
+
 export const topics = {
   ready: (name: string) => `${RESERVED}/host/ready/${name}`,
   stop: (name: string) => `${RESERVED}/host/stop/${name}`,
   world: (verb: string) => `${RESERVED}/host/world/${verb}`,
   replies: (username: string) => `${RESERVED}/reply/${clientSegment(username)}/+`,
   reply: (username: string, id: string) => `${RESERVED}/reply/${clientSegment(username)}/${id}`,
+  /** A visitor's request to a plugin's verb. Only the host publishes here. */
+  pluginRequest: (name: string, verb: string) => `${RESERVED}/plugin/${name}/request/${verb}`,
+  /** A plugin tells the world's visitors something. Answered by the host. */
+  visitorsPublish: `${RESERVED}/host/visitors/publish`,
+  /** A plugin publishes a file for visitors. Answered by the host. */
+  filesPut: `${RESERVED}/host/files/put`,
+  /** A plugin gives the host bytes to hold for visitors under a name. Answered by the host. */
+  dataPut: `${RESERVED}/host/data/put`,
 };
 
 /**
- * JSON, refusing what would not survive it. `JSON.stringify` turns an
- * `ArrayBuffer` into `{}` and drops a function without a word, and a body
+ * JSON, with bytes written as `{ "$bytes": "<base64>" }`, refusing what would
+ * not survive it: `JSON.stringify` drops a function without a word, and a body
  * that arrives as something other than what was sent is worse than an error.
+ * A message past the bus's limit is refused here, at the sender, where the
+ * plugin can be told why; the broker refuses it too, by closing the connection.
  */
-function toJson(value: unknown): string {
-  return JSON.stringify(value, (_key, v: unknown) => {
-    if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
-      throw new TypeError("the plugin bus carries JSON; bytes are not supported yet");
-    }
+function toJson(value: unknown): Buffer {
+  const text = JSON.stringify(value, function (this: Record<string, unknown>, key: string, v: unknown) {
+    // A Buffer has its own toJSON, so by now `v` is that method's output; the holder still has the bytes.
+    const raw = this[key];
+    if (raw instanceof ArrayBuffer) return { $bytes: Buffer.from(raw).toString("base64") };
+    if (ArrayBuffer.isView(raw)) return { $bytes: Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString("base64") };
     if (typeof v === "function" || typeof v === "symbol" || typeof v === "bigint") {
       throw new TypeError(`the plugin bus carries JSON; a ${typeof v} does not survive it`);
     }
     return v;
   });
+  const payload = Buffer.from(text);
+  if (payload.length > MAX_MESSAGE_BYTES) throw new RangeError(`a message on the plugin bus is at most ${MAX_MESSAGE_BYTES} bytes`);
+  return payload;
+}
+
+/** Whether `v` is bytes as the wire writes them: an object with the one key `$bytes`, holding a string. */
+export function isBytesObject(v: unknown): v is { $bytes: string } {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  const keys = Object.keys(v);
+  return keys.length === 1 && keys[0] === "$bytes" && typeof (v as { $bytes: unknown }).$bytes === "string";
+}
+
+/** A decoded JSON value with every `{ "$bytes" }` in it turned into a byte array. */
+export function withBytes(v: unknown): unknown {
+  if (v === null || typeof v !== "object") return v;
+  if (isBytesObject(v)) return Buffer.from(v.$bytes, "base64");
+  if (Array.isArray(v)) return v.map(withBytes);
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, withBytes(x)]));
 }
 
 export function encodePublish(body: unknown): Buffer {
-  return Buffer.from(toJson({ body: body ?? null }));
+  return toJson({ body: body ?? null });
 }
 
 export function encodeRequest(id: string, replyTo: string, body: unknown): Buffer {
-  return Buffer.from(toJson({ id, reply_to: replyTo, body: body ?? null }));
+  return toJson({ id, reply_to: replyTo, body: body ?? null });
 }
 
 export function encodeReply(
   id: string,
   result: { ok: true; body: unknown } | { ok: false; error: { code: string; message: string } },
 ): Buffer {
-  return Buffer.from(toJson(result.ok ? { id, ok: true, body: result.body ?? null } : { id, ok: false, error: result.error }));
+  return toJson(result.ok ? { id, ok: true, body: result.body ?? null } : { id, ok: false, error: result.error });
 }
 
-/** Reads an envelope. Throws on anything that is not one. */
-export function decode(payload: Buffer | Uint8Array | string): Envelope {
+/** Whether a JSON value holds a `$bytes` key anywhere: how bytes are written on the bus, which a visitor's body may not carry. */
+export function carriesBytes(v: unknown): boolean {
+  if (v === null || typeof v !== "object") return false;
+  if (Array.isArray(v)) return v.some(carriesBytes);
+  return Object.entries(v).some(([k, x]) => k === "$bytes" || carriesBytes(x));
+}
+
+/**
+ * Reads an envelope. Throws on anything that is not one. Bytes arrive as
+ * byte arrays unless `bytes` is false: the broker reads every envelope to
+ * route it, and has no use for a decoded file.
+ */
+export function decode(payload: Buffer | Uint8Array | string, bytes = true): Envelope {
   const text = typeof payload === "string" ? payload : Buffer.from(payload).toString("utf8");
-  const m = JSON.parse(text) as Record<string, unknown> | null;
+  const m = JSON.parse(text, bytes ? (_key, v: unknown) => (isBytesObject(v) ? Buffer.from(v.$bytes, "base64") : v) : undefined) as Record<string, unknown> | null;
   if (m === null || typeof m !== "object" || Array.isArray(m)) throw new TypeError("an envelope is a JSON object");
   if (typeof m.ok === "boolean" && typeof m.id === "string") {
     if (m.ok) return { kind: "reply", id: m.id, ok: true, body: m.body };

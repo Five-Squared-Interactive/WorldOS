@@ -31,7 +31,7 @@ export function ensureBuilt(): void {
   execFileSync(
     process.execPath,
     [join(PKG, "node_modules", "typescript", "bin", "tsc"), "-p", join(PKG, "tsconfig.json")],
-    { cwd: PKG, stdio: "pipe" },
+    { cwd: PKG, stdio: "pipe", windowsHide: true },
   );
 }
 
@@ -44,6 +44,6 @@ export function buildFresh(): void {
   execFileSync(
     process.execPath,
     [join(PKG, "node_modules", "typescript", "bin", "tsc"), "-p", join(PKG, "tsconfig.json")],
-    { cwd: PKG, stdio: "pipe" },
+    { cwd: PKG, stdio: "pipe", windowsHide: true },
   );
 }

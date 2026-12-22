@@ -26,7 +26,7 @@ describe("worldos serve --worlds", () => {
     const root = mkdtempSync(join(tmpdir(), "worldos-bin-"));
     cleanup.push(() => rmSync(root, { recursive: true, force: true }));
     mkdirSync(join(root, "garden", "assets"), { recursive: true });
-    const child = spawn(process.execPath, [BIN, "serve", "--worlds", root, "--port", "0", "--store", "json"], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [BIN, "serve", "--worlds", root, "--port", "0", "--store", "json"], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     cleanup.push(() => void child.kill());
     const line = await new Promise<string>((ok, fail) => {
       let out = "";
@@ -48,7 +48,7 @@ describe("worldos serve --worlds", () => {
     cleanup.push(() => rmSync(root, { recursive: true, force: true }));
     mkdirSync(join(root, "garden", "assets"), { recursive: true });
     writeFileSync(join(root, "garden", "assets", "bench.glb"), "");
-    const child = spawn(process.execPath, [BIN, "serve", "--worlds", root, "--port", "0", "--store", "json", "--limit-writes-per-minute", "1"], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [BIN, "serve", "--worlds", root, "--port", "0", "--store", "json", "--limit-writes-per-minute", "1"], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     cleanup.push(() => void child.kill());
     const url = await new Promise<string>((ok, fail) => {
       let out = "";
@@ -67,7 +67,7 @@ describe("worldos serve --worlds", () => {
   });
 
   it("a limit that is not a non-negative number is a usage error, not a silent default", async () => {
-    const child = spawn(process.execPath, [BIN, "serve", "--worlds", tmpdir(), "--limit-plugins", "lots"], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [BIN, "serve", "--worlds", tmpdir(), "--limit-plugins", "lots"], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     const [code, err] = await new Promise<[number | null, string]>((ok) => {
       let e = "";
       child.stderr.on("data", (d) => (e += String(d)));

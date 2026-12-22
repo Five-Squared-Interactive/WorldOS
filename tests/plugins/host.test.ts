@@ -298,7 +298,7 @@ describe("supervision (#516 test 6)", () => {
       "stubborn",
       `import { spawn } from "node:child_process"; import { writeFileSync } from "node:fs";
        export function start() {
-         const kid = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+         const kid = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
          writeFileSync("pids.txt", process.pid + " " + kid.pid);
        }
        export function stop() { return new Promise(() => {}); }`,
@@ -318,7 +318,7 @@ describe("supervision (#516 test 6)", () => {
     await b.ph.waitFor("echo", "running", 15_000);
     // A second runner on the same broker, started by hand with a credential of its own.
     const cred = b.ph.broker.issue("orphan");
-    const child = spawn(process.execPath, [RUNNER], { cwd: dir, stdio: ["pipe", "ignore", "ignore"] });
+    const child = spawn(process.execPath, [RUNNER], { cwd: dir, stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
     const exited = new Promise<number | null>((r) => child.once("exit", (code) => r(code)));
     child.stdin.write(JSON.stringify({ name: "orphan", entry: join(dir, "plugins", "echo", "main.mjs"), config: {}, bus: { url: b.ph.busUrl, ...cred }, launch: "x1" }) + "\n");
     await pause(1500);

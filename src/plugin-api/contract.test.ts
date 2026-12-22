@@ -74,6 +74,7 @@ function compile(body: string): string | null {
       execFileSync(process.execPath, [TSC, "-p", join(dir, "tsconfig.json")], {
         encoding: "utf8",
         stdio: "pipe",
+        windowsHide: true,
       });
       return null;
     } catch (err) {
@@ -365,5 +366,174 @@ describe("the contract stays INTERNAL (#177 test 6)", () => {
 
   it("says so in its own header, so a reader of the file learns it too", () => {
     expect(SOURCE).toMatch(/INTERNAL/);
+  });
+});
+
+describe("a plugin answers visitors, tells them things and publishes files", () => {
+  it("compiles a plugin that uses requests, visitors and files, with a Python manifest", () => {
+    const out = compile(`
+      import type { PluginContext, PluginManifest, PluginVisitorContext } from ${JSON.stringify(API)};
+
+      export const manifest: PluginManifest = {
+        name: "runs", version: "0.1.0", entry: "./main.py",
+        runtime: "process:python", scopes: [],
+        requests: { start: { who: "placement" }, status: { who: "reader" }, reset: { who: "owner" }, restock: { who: "palette" } },
+        topics: ["progress"],
+      };
+
+      export function start(ctx: PluginContext & PluginVisitorContext): void {
+        void ctx.world; void ctx.bus;
+        const cancel = ctx.requests.handle("start", async (request) => {
+          const who: string | null = request.principal;
+          const scopes: string[] = request.scopes;
+          void who; void scopes; void request.body;
+          const told = await ctx.visitors.publish("progress", { done: 0 });
+          const file = await ctx.files.put("result.json", new Uint8Array([123, 125]), "json");
+          const n: number = told.n;
+          const ref: string = file.ref;
+          void n; void file.sha256; void file.size;
+          return { status: 202, body: { job: "j1", ref } };
+        });
+        ctx.requests.handle("status", () => ({ status: 200 }));
+        cancel();
+      }
+    `);
+    expect(out, `the fixture did not compile:\n${out}`).toBeNull();
+  });
+
+  it("keeps a manifest without requests or topics valid", () => {
+    const out = compile(`
+      import type { PluginManifest } from ${JSON.stringify(API)};
+      export const m: PluginManifest = { name: "d", version: "1", entry: "./m.js", runtime: "process:node", scopes: [] };
+    `);
+    expect(out).toBeNull();
+  });
+
+  it("lets a verb say it takes sends, with a boolean and nothing else", () => {
+    const manifest = (send: string) => `
+      import type { PluginManifest } from ${JSON.stringify(API)};
+      export const m: PluginManifest = {
+        name: "d", version: "1", entry: "./m.js", runtime: "process:node", scopes: [],
+        requests: { fly: { who: "placement", send: ${send} }, ask: { who: "reader" } },
+      };
+    `;
+    expect(compile(manifest("true"))).toBeNull();
+    expect(compile(manifest("false"))).toBeNull();
+    expect(compile(manifest('"yes"')), 'send: "yes" compiled').not.toBeNull();
+  });
+
+  it("lets a manifest name the data a plugin holds, each with who may read it, in the words a verb uses", () => {
+    const manifest = (data: string) => `
+      import type { PluginManifest } from ${JSON.stringify(API)};
+      export const m: PluginManifest = {
+        name: "d", version: "1", entry: "./m.js", runtime: "process:node", scopes: [],
+        data: ${data},
+      };
+    `;
+    expect(compile(manifest('{ "near-positions": { who: "reader" }, shade: { who: "placement" }, p: { who: "palette" }, o: { who: "owner" } }'))).toBeNull();
+    expect(compile(manifest('{ near: { who: "everyone" } }')), 'who: "everyone" compiled').not.toBeNull();
+    expect(compile(manifest('{ near: {} }')), "data with no who compiled").not.toBeNull();
+    expect(compile(manifest('["near"]')), "a list of names compiled").not.toBeNull();
+  });
+
+  it("gives a plugin data.put: a name and bytes in, the size held out, and nothing but bytes", () => {
+    const plugin = (call: string) => `
+      import type { PluginContext, PluginVisitorContext } from ${JSON.stringify(API)};
+      export async function start(ctx: PluginContext & PluginVisitorContext): Promise<number> {
+        const held = await ${call};
+        return held.size;
+      }
+    `;
+    expect(compile(plugin('ctx.data.put("near-positions", new Uint8Array(12))'))).toBeNull();
+    expect(compile(plugin('ctx.data.put("near-positions", new Uint8Array(new Float32Array(3).buffer))'))).toBeNull();
+    expect(compile(plugin('ctx.data.put("near-positions", "text")')), "text compiled").not.toBeNull();
+    expect(compile(plugin('ctx.data.put("near-positions", [1, 2, 3])')), "a list compiled").not.toBeNull();
+    expect(compile(plugin('ctx.data.put("near-positions")')), "no bytes compiled").not.toBeNull();
+  });
+
+  it("refuses a `who` outside reader, placement, palette and owner", () => {
+    const out = compile(`
+      import type { PluginManifest } from ${JSON.stringify(API)};
+      export const m: PluginManifest = {
+        name: "d", version: "1", entry: "./m.js", runtime: "process:node", scopes: [],
+        requests: { start: { who: "everyone" } },
+      };
+    `);
+    expect(out, "who: everyone compiled").not.toBeNull();
+    expect(out).toMatch(/"everyone"/);
+  });
+
+  it("refuses a topic that is not a string", () => {
+    const out = compile(`
+      import type { PluginManifest } from ${JSON.stringify(API)};
+      export const m: PluginManifest = {
+        name: "d", version: "1", entry: "./m.js", runtime: "process:node", scopes: [],
+        topics: [7],
+      };
+    `);
+    expect(out, "a numeric topic compiled").not.toBeNull();
+    expect(out).toMatch(/'number' is not assignable to type 'string'/);
+  });
+
+  it("refuses files.put given a string for its bytes", () => {
+    const out = compile(`
+      import type { PluginVisitorContext } from ${JSON.stringify(API)};
+      export const f = (ctx: PluginVisitorContext) => ctx.files.put("a.json", "{}", "json");
+    `);
+    expect(out, "files.put took a string for bytes").not.toBeNull();
+    expect(out).toMatch(/'string' is not assignable to parameter of type 'Uint8Array/);
+  });
+
+  it("refuses a file type outside the list, and an answer with no status", () => {
+    const html = compile(`
+      import type { PluginVisitorContext } from ${JSON.stringify(API)};
+      export const f = (ctx: PluginVisitorContext) => ctx.files.put("a.html", new Uint8Array(0), "html");
+    `);
+    expect(html, "an html file type compiled").not.toBeNull();
+    expect(html).toMatch(/"html"/);
+    const bare = compile(`
+      import type { PluginVisitorContext } from ${JSON.stringify(API)};
+      export const f = (ctx: PluginVisitorContext) => ctx.requests.handle("x", () => ({ body: 1 }));
+    `);
+    expect(bare, "an answer with no status compiled").not.toBeNull();
+    expect(bare).toMatch(/status/);
+  });
+
+  // A host with no visitors to serve hands a plugin a PluginContext alone. What is for visitors is asked for by
+  // name, so a plugin that needs it cannot be started on the lesser context without the compiler saying so.
+  it("keeps what is for visitors off the context every host gives", () => {
+    for (const member of ["requests", "visitors", "files"]) {
+      const out = compile(`
+        import type { PluginContext } from ${JSON.stringify(API)};
+        export const f = (ctx: PluginContext) => ctx.${member};
+      `);
+      expect(out, `ctx.${member} compiled on a plain PluginContext`).not.toBeNull();
+      expect(out).toMatch(new RegExp(`Property '${member}' does not exist on type 'PluginContext'`));
+    }
+  });
+
+  it("refuses to hand a plugin that needs visitors a context without them", () => {
+    const out = compile(`
+      import type { PluginContext, PluginVisitorContext } from ${JSON.stringify(API)};
+      declare const plain: PluginContext;
+      const start = (ctx: PluginContext & PluginVisitorContext): void => void ctx;
+      start(plain);
+    `);
+    expect(out, "a plain context was taken for one with visitors").not.toBeNull();
+    expect(out).toMatch(/PluginVisitorContext/);
+  });
+
+  it("takes a host's own object for the visitor context when its three members have these shapes", () => {
+    const out = compile(`
+      import type { PluginVisitorContext, PublishedFile, RequestAnswer, VisitorRequest } from ${JSON.stringify(API)};
+      const host = {
+        requests: { handle: (verb: string, fn: (request: VisitorRequest) => RequestAnswer | Promise<RequestAnswer>): (() => void) => { void verb; void fn; return () => {}; } },
+        visitors: { publish: async (topic: string, body: unknown): Promise<{ n: number }> => { void topic; void body; return { n: 1 }; } },
+        files: { put: async (name: string, bytes: Uint8Array, type: "json" | "csv" | "txt" | "png" | "jpg" | "webp" | "glb"): Promise<PublishedFile> => { void name; void bytes; void type; return { ref: "assets/plugins/p/h.json", sha256: "h", size: 0 }; } },
+        data: { put: async (name: string, bytes: Uint8Array): Promise<{ size: number }> => { void name; return { size: bytes.byteLength }; } },
+      };
+      export const ctx: PluginVisitorContext = host;
+    `);
+    expect(out, `a host's object did not satisfy the contract:\n${out}`).toBeNull();
   });
 });

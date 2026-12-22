@@ -1,0 +1,13 @@
+{
+  "name": "py-sample",
+  "version": "0.1.0",
+  "entry": "./main.py",
+  "runtime": "process:python",
+  "scopes": [],
+  "requests": {
+    "whoami": { "who": "reader" },
+    "report": { "who": "placement" },
+    "wait": { "who": "reader" }
+  },
+  "topics": ["report"]
+}

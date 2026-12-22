@@ -32,7 +32,7 @@ describe("tests colocated with the source are collected (#177 step 1)", () => {
     const out = execFileSync(
       process.execPath,
       [join(PKG, "node_modules", "vitest", "vitest.mjs"), "list", "--filesOnly"],
-      { cwd: PKG, encoding: "utf8", stdio: "pipe" },
+      { cwd: PKG, encoding: "utf8", stdio: "pipe", windowsHide: true },
     );
     const listed = out.split("\n").map((l) => l.trim().replace(/\\/g, "/"));
     expect(
@@ -66,7 +66,7 @@ describe("colocated tests never reach the build output (#177 step 1)", () => {
       execFileSync(
         process.execPath,
         [join(PKG, "node_modules", "typescript", "bin", "tsc"), "-p", "tsconfig.json", "--outDir", out],
-        { cwd: PKG, encoding: "utf8", stdio: "pipe" },
+        { cwd: PKG, encoding: "utf8", stdio: "pipe", windowsHide: true },
       );
       const emitted: string[] = [];
       const walk = (dir: string) => {
@@ -93,7 +93,7 @@ describe("colocated tests never reach the build output (#177 step 1)", () => {
     const shown = execFileSync(
       process.execPath,
       [join(PKG, "node_modules", "typescript", "bin", "tsc"), "-p", "tsconfig.json", "--showConfig"],
-      { cwd: PKG, encoding: "utf8", stdio: "pipe" },
+      { cwd: PKG, encoding: "utf8", stdio: "pipe", windowsHide: true },
     );
     const config = JSON.parse(shown) as { exclude?: string[]; files?: string[] };
     const excluded = (config.exclude ?? []).some((e) => e.replace(/\\/g, "/").includes("*.test.ts"));

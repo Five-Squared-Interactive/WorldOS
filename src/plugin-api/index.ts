@@ -215,6 +215,106 @@ export interface PluginContext {
   };
 }
 
+/**
+ * What a host that serves a world to visitors hands a plugin beside its
+ * `PluginContext`: the same object carries both, and such a plugin's
+ * `start` takes `PluginContext & PluginVisitorContext`.
+ *
+ * It is its own interface, not three more members of `PluginContext`,
+ * because not every host has visitors to serve. The Node host does. A
+ * host with none hands a plugin a `PluginContext` and nothing here, and a
+ * plugin that needs visitors says so in the type it asks for, so it cannot
+ * be handed the lesser context by mistake.
+ */
+export interface PluginVisitorContext {
+  /**
+   * Requests from the world's visitors, one handler per verb the manifest
+   * declares under `requests`. The host takes the request, decides who is
+   * asking and whether they may, and only then calls the handler: a
+   * request for a verb the manifest does not declare never arrives.
+   */
+  requests: {
+    handle(verb: string, fn: (request: VisitorRequest) => RequestAnswer | Promise<RequestAnswer>): Cancel;
+  };
+
+  /**
+   * Telling the world's visitors something, on a topic the manifest
+   * declares under `topics`. The host keeps the latest body of each topic
+   * and serves it to anyone who can read the world, so a body is as public
+   * as the world is. Resolves with the number the host gave this publish;
+   * a later publish on the topic has a higher one.
+   */
+  visitors: {
+    publish(topic: string, body: unknown): Promise<{ n: number }>;
+  };
+
+  /**
+   * Publishing a file for visitors to load. The host names it by the hash
+   * of its bytes, so a published file never changes and the same bytes
+   * published twice are one file; `name` is a label for the host's log and
+   * decides nothing. Bytes go through the host, never through a path: the
+   * contract still gives a plugin no filesystem.
+   */
+  files: {
+    put(name: string, bytes: Uint8Array, type: PublishedFileType): Promise<PublishedFile>;
+  };
+
+  /**
+   * Holding bytes for visitors under a name the manifest declares under
+   * `data`: what the plugin has just worked out, too large or too plain for
+   * a topic's JSON. The host keeps the newest bytes under each name, in
+   * place of the last, and serves them to whoever the manifest says may
+   * read that name. Resolves with the size it now holds.
+   *
+   * Data is live, and is not a file: it is kept in memory, never written
+   * into the world's files, has no address of its own bytes, and is gone
+   * when the host stops. `files.put` is for what should stay.
+   */
+  data: {
+    put(name: string, bytes: Uint8Array): Promise<{ size: number }>;
+  };
+}
+
+/**
+ * Who may make a request: `reader` is anyone who can read the world, with
+ * or without a pass; the others are the scope the asker must hold in it.
+ */
+export type RequestWho = "reader" | "placement" | "palette" | "owner";
+
+/** One visitor's request, as the host hands it to the verb's handler. */
+export interface VisitorRequest {
+  /**
+   * The name on a pass the host verified itself, or `null` for a visitor
+   * who showed none. Set by the host and by nothing else: whatever the
+   * visitor wrote, a `principal` included, is inside `body`.
+   */
+  principal: string | null;
+  /** The scopes the asker holds in this world, as the host read them. */
+  scopes: string[];
+  /** The visitor's own JSON, unchecked. */
+  body: unknown;
+}
+
+/**
+ * What the visitor is answered: an HTTP status from 200 to 599 and a JSON
+ * body. Work that outlasts the host's wait answers 202 with `{ job }` at
+ * once and reports through `visitors.publish`.
+ */
+export interface RequestAnswer {
+  status: number;
+  body?: unknown;
+}
+
+/** The kinds of file a plugin may publish. Pictures and models are checked by their bytes. */
+export type PublishedFileType = "json" | "csv" | "txt" | "png" | "jpg" | "webp" | "glb";
+
+export interface PublishedFile {
+  /** Where the file is read, relative to the world's own address: `assets/plugins/<name>/<sha256>.<ext>`. */
+  ref: string;
+  sha256: string;
+  size: number;
+}
+
 export interface PluginManifest {
   name: string;
   version: string;
@@ -233,4 +333,27 @@ export interface PluginManifest {
    * mistake visible at authoring time.
    */
   scopes: Array<"placement" | "palette">;
+  /**
+   * The verbs visitors may ask of this plugin, and who may ask each. A
+   * verb is lower-case letters, digits and `-`, 1 to 32 characters; a
+   * manifest declares at most 64. Absent, visitors can ask nothing.
+   *
+   * `send: true` says the verb also takes sends: requests a visitor wants
+   * no answer to, many times a second. The host answers a send itself, as
+   * soon as it has read it, and calls the verb's handler as for any
+   * request; what the handler returns is dropped. Sends have their own,
+   * higher, rate, so a verb takes them only when it says so.
+   */
+  requests?: Record<string, { who: RequestWho; send?: boolean }>;
+  /**
+   * The topics this plugin may tell visitors on, each named as a verb is;
+   * at most 16. Absent, it tells them nothing.
+   */
+  topics?: string[];
+  /**
+   * The names this plugin holds data under for visitors, each named as a
+   * verb is, and who may read each, in a verb's own words; at most 32.
+   * Absent, it holds none.
+   */
+  data?: Record<string, { who: RequestWho }>;
 }

@@ -38,8 +38,23 @@ export interface ChangesNotifier {
   changed(worldSeq: number): void;
   /** A palette file was written or removed; `worldSeq` is the store's sequence, unchanged by it. */
   paletteChanged(ref: string, worldSeq: number): void;
+  /**
+   * A plugin told visitors something on one of its topics; `n` is the
+   * host's number for that telling. Told at the path `plugins`, naming the
+   * plugin, the topic and `n` and never the body: a shell reads the body
+   * from the store, so a notice a room member made up tells it nothing.
+   * Notices for one topic are spaced PLUGIN_NOTICE_SPACING_MS apart, the
+   * last one always told.
+   */
+  pluginTold(plugin: string, topic: string, n: number): void;
   close(): void;
 }
+
+/**
+ * The least time between two notices for one topic of one plugin: thirty a second, which is as fast as a shell
+ * reads a topic for a listener who asks for it.
+ */
+export const PLUGIN_NOTICE_SPACING_MS = 33;
 
 export function createChangesNotifier(o: {
   address: string;
@@ -86,6 +101,35 @@ export function createChangesNotifier(o: {
       }),
     );
   };
+  // What plugins told, by plugin and topic: the latest `n` not yet told in the room, when it was last told, and
+  // the timer that tells it once the spacing has passed.
+  const told = new Map<string, { plugin: string; topic: string; waiting: number | null; last: number; timer?: ReturnType<typeof setTimeout> }>();
+  const submitPlugin = (plugin: string, topic: string, n: number): void => {
+    socket!.send(
+      encodeFrame({
+        v: PROTOCOL_VERSION,
+        type: "op/submit",
+        body: { rid: `p${prefix}-${++rids}`, path: "plugins", intent: { ...named(), plugin, plugin_topic: topic, n } },
+      }),
+    );
+  };
+  /** Tells a topic's waiting `n` if the room is joined and the spacing has passed, or sets the timer that will. */
+  const flushPlugin = (key: string): void => {
+    const t = told.get(key);
+    if (!t || t.waiting === null || closed || !attached || !socket || t.timer) return;
+    const wait = t.last + PLUGIN_NOTICE_SPACING_MS - Date.now();
+    if (wait > 0) {
+      t.timer = setTimeout(() => {
+        t.timer = undefined;
+        flushPlugin(key);
+      }, wait);
+      return;
+    }
+    const n = t.waiting;
+    t.waiting = null;
+    t.last = Date.now();
+    submitPlugin(t.plugin, t.topic, n);
+  };
   const retry = (): void => {
     if (closed) return;
     timer = setTimeout(connect, wait);
@@ -118,6 +162,7 @@ export function createChangesNotifier(o: {
             submitPalette(heldPalette.ref, heldPalette.worldSeq);
             heldPalette = null;
           }
+          for (const key of told.keys()) flushPlugin(key);
         }
       }
     });
@@ -143,9 +188,19 @@ export function createChangesNotifier(o: {
       if (attached && socket) submitPalette(ref, worldSeq);
       else heldPalette = { ref, worldSeq };
     },
+    pluginTold(plugin, topic, n) {
+      if (closed) return;
+      const key = `${plugin}/${topic}`;
+      const t = told.get(key) ?? { plugin, topic, waiting: null, last: 0 };
+      told.set(key, t);
+      // Only the latest matters: a shell reads the topic's latest body whichever notice it acts on.
+      t.waiting = Math.max(t.waiting ?? 0, n);
+      flushPlugin(key);
+    },
     close() {
       closed = true;
       if (timer) clearTimeout(timer);
+      for (const t of told.values()) if (t.timer) clearTimeout(t.timer);
       socket?.close();
       socket = undefined;
     },

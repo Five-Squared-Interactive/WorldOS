@@ -1,6 +1,6 @@
 {
   "name": "@fivesqd/worldos",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -19,7 +19,7 @@
   "types": "dist/index.d.ts",
   "dependencies": {
     "@fivesqd/veml-parse": "^0.1.0",
-    "@fivesqd/worldsync": "^3.0.0",
+    "@fivesqd/worldsync": "^3.1.0",
     "aedes": "^1.1.1",
     "mqtt": "^5.15.2"
   },
@@ -50,6 +50,8 @@
   },
   "files": [
     "bin",
-    "dist"
+    "dist",
+    "python",
+    "examples/plugins"
   ]
 }

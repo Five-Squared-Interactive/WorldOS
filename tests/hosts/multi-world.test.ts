@@ -128,6 +128,7 @@ describe("one process, every world in a directory", () => {
     cleanup.push(() => server.close());
     const res = await fetch(`${server.url}/.well-known/placement-writes.json`);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ descriptions: ["https://worlds.example/w/garden/placements.json"] });
+    // This world names no documents and no plugins address, so the description is listed for none of either.
+    expect(await res.json()).toEqual({ descriptions: ["https://worlds.example/w/garden/placements.json"], documents: { "https://worlds.example/w/garden/placements.json": [] }, plugins: {} });
   });
 });

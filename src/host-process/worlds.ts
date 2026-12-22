@@ -18,12 +18,13 @@
  * a request may take. A world's own plugins do not count: one world's
  * crashed plugin must not take every other world out of service.
  */
+import { vouchedPlugins } from "./plugin-routes.js";
 import { accessSync, constants, existsSync, readdirSync, statSync } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { join } from "node:path";
 import { WorldOSError } from "../errors.js";
-import { answerError, closeServer, handle, identityOf, openWorld, type OpenWorld, type OpenWorldOptions } from "./http.js";
+import { answerError, closeServer, handle, identityOf, openWorld, VOUCHED_WRITER, type OpenWorld, type OpenWorldOptions, type VouchedRequest } from "./http.js";
 import { Admission, answerHealth, DRAIN_MS, RESERVED_NAMES, type Readiness } from "./lifecycle.js";
 import { answerMetrics, bothMeters, createRegistry } from "./metrics.js";
 
@@ -75,6 +76,13 @@ export interface WorldsOptions extends OpenWorldOptions {
 /** The file whose presence in a world's directory makes it restricted. */
 export const RESTRICTED_FILE = "restricted";
 
+/** The vouching file of a host of many worlds (client-hints profile). */
+interface VouchingFile {
+  descriptions: string[];
+  documents: Record<string, string[]>;
+  plugins: Record<string, { address: string; documents: string[] }>;
+}
+
 export async function serveWorlds(opts: WorldsOptions): Promise<WorldsServer> {
   const { dir, port: wanted, host: bind = "127.0.0.1", requestTimeoutMs = REQUEST_TIMEOUT_MS, open: opener = openWorld, reader, metrics, ...given } = opts;
   // Asked for, every world's counts are kept here too and answered at /metrics.
@@ -120,11 +128,37 @@ export async function serveWorlds(opts: WorldsOptions): Promise<WorldsServer> {
     }
     return w;
   };
-  const descriptions = (): string[] =>
-    readdirSync(dir, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && WORLD_ID.test(e.name) && !RESERVED_NAMES.has(e.name) && !restricted(join(dir, e.name)))
-      .map((e) => identityOf(join(dir, e.name)).description)
-      .filter((d): d is string => typeof d === "string");
+  const clashesSaid = new Set<string>();
+  /**
+   * Every world's description with that world's own documents, and its own plugins address and their documents:
+   * one world's never stand for another's.
+   */
+  const vouchingFile = (): VouchingFile => {
+    const out: VouchingFile = { descriptions: [], documents: {}, plugins: {} };
+    const takenBy = new Map<string, string>();
+    // In name order, so which world keeps a description two of them name does not depend on the directory listing.
+    for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      if (!e.isDirectory() || !WORLD_ID.test(e.name) || RESERVED_NAMES.has(e.name) || restricted(join(dir, e.name))) continue;
+      const config = identityOf(join(dir, e.name));
+      if (typeof config.description !== "string") continue;
+      // A description is one world's. A second world that names it would add its own documents to the first's,
+      // which is the borrowing this file exists to stop: it is refused, and said once.
+      const first = takenBy.get(config.description);
+      if (first !== undefined) {
+        const clash = `${e.name}\n${config.description}`;
+        if (!clashesSaid.has(clash)) {
+          clashesSaid.add(clash);
+          console.error(`[worldos] world ${e.name} names the description ${config.description}, which is already world ${first}'s: ${e.name} is not vouched for. Give each world its own description.`);
+        }
+        continue;
+      }
+      takenBy.set(config.description, e.name);
+      out.descriptions.push(config.description);
+      out.documents[config.description] = config.documents;
+      Object.assign(out.plugins, vouchedPlugins(config.description, config.plugins));
+    }
+    return out;
+  };
 
   const readiness = (): Readiness => {
     if (admission.stage !== "serving") return { ready: false, reason: "stopping" };
@@ -157,7 +191,7 @@ export async function serveWorlds(opts: WorldsOptions): Promise<WorldsServer> {
       if (req.method === "GET" && path === ".well-known/placement-writes.json") {
         res.setHeader("access-control-allow-origin", "*");
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ descriptions: descriptions() }));
+        res.end(JSON.stringify(vouchingFile()));
         return;
       }
       const slash = path.indexOf("/");
@@ -166,6 +200,10 @@ export async function serveWorlds(opts: WorldsOptions): Promise<WorldsServer> {
       // A restricted world is the host's in front of this store to show: to anyone but that host it is not here.
       const d = worldDir(id);
       const world = d && restricted(d) && !fromReader(req) ? null : worldFor(id);
+      // A writer that host vouches for is taken from it alone: the mark is set here, where the credential was checked,
+      // and no header a client sends can set it. The world's grants still decide what that writer may do.
+      const vouched = req.headers["x-store-writer"];
+      if (typeof vouched === "string" && vouched !== "" && fromReader(req)) (req as VouchedRequest)[VOUCHED_WRITER] = vouched;
       if (!world) {
         // Said to a page on any origin too, so it learns the world is not
         // here rather than seeing a request its browser blocked.

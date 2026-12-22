@@ -184,9 +184,9 @@ describe("what the world takes writes for", () => {
     const res = await fetch(`${server.url}/.well-known/planet-writes.json`);
     expect(res.status).toBe(200);
     expect(res.headers.get("access-control-allow-origin")).toBe("*");
-    expect(await res.json()).toEqual({ descriptions: ["https://planet.example/planet.json"] });
+    expect(await res.json()).toEqual({ descriptions: ["https://planet.example/planet.json"], documents: { "https://planet.example/planet.json": [] } });
     const none = await serve({ issuer: id.url, backend: false });
-    expect(await (await fetch(`${none.url}/.well-known/planet-writes.json`)).json()).toEqual({ descriptions: [] });
+    expect(await (await fetch(`${none.url}/.well-known/planet-writes.json`)).json()).toEqual({ descriptions: [], documents: {} });
   }, 60_000);
 
   it("will not start with an issuer it names without its clients: every token of that issuer would be refused, or worse, taken", async () => {

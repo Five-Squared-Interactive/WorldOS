@@ -7,6 +7,11 @@
  *
  *   worldos serve <dir>            one world: its directory over HTTP
  *   worldos serve --worlds <dir>   every world under <dir>, at /<id>/...
+ *   worldos plugins setup <dir>    make the Python environment of each process:python plugin of
+ *                                  the world at <dir>, and install its requirements.txt. `serve`
+ *                                  never does this: it refuses a plugin whose environment is
+ *                                  missing or out of date. --python <path> names the Python to
+ *                                  make environments with (default: python3, then python, then py)
  *
  *   --port <n>    default 8792 (0 picks a free one)
  *   --host <ip>   default 127.0.0.1; 0.0.0.0 inside a container
@@ -55,9 +60,22 @@ const flag = (name, dflt) => {
   return i >= 0 && args[i + 1] !== undefined ? args[i + 1] : dflt;
 };
 const usage = () => {
-  console.error("usage: worldos serve <dir> [--port 8792] [--host 127.0.0.1] [--store sqlite|json]\n       worldos serve --worlds <dir> [--port 8792] [--host 127.0.0.1] [--store sqlite|json]");
+  console.error("usage: worldos serve <dir> [--port 8792] [--host 127.0.0.1] [--store sqlite|json]\n       worldos serve --worlds <dir> [--port 8792] [--host 127.0.0.1] [--store sqlite|json]\n       worldos plugins setup <dir> [--python <path>]");
   process.exit(2);
 };
+if (args[0] === "plugins" && args[1] === "setup") {
+  const target = args[2] && !args[2].startsWith("--") ? args[2] : undefined;
+  if (!target) {
+    console.error("usage: worldos plugins setup <dir> [--python <path>]");
+    process.exit(2);
+  }
+  const { setupPythonPlugins } = await import(new URL("../dist/host-process/plugins/python-env.js", import.meta.url).href);
+  const python = flag("--python");
+  const results = setupPythonPlugins(resolve(target), { ...(python ? { python } : {}), log: (line) => console.log(`worldos: ${line}`) });
+  if (results.length === 0) console.log("worldos: no process:python plugins here");
+  for (const r of results) (r.ok ? console.log : console.error)(`worldos: ${r.name}: ${r.detail}`);
+  process.exit(results.every((r) => r.ok) ? 0 : 1);
+}
 if (args[0] !== "serve") usage();
 const worlds = flag("--worlds");
 /** Flags that take no value, so the word after one is not theirs. */

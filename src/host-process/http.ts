@@ -14,9 +14,10 @@
  * pin HTTP statuses. Written down here rather than left to a reader to
  * infer from the numbers.
  */
-import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { PUBLISHED_FILE, PUBLISHED_TYPES } from "./plugins/files.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { checkGrant, createWorldOS, type Asker, type WorldOS } from "../index.js";
 import { forbidden, invalidRecord, WorldOSError, type ErrorCode } from "../errors.js";
 import { blockRoute, wakeRoute } from "../core/namespace.js";
@@ -30,6 +31,8 @@ import { PaletteRefusal, paletteName, removePaletteFile, writePaletteFile } from
 import { worldPicture, writeWorldPicture } from "./picture.js";
 import { createRateLimiter, effectiveLimits, limitsOf, storeBytesUsed, type RateLimiter, type WorldLimits } from "./limits.js";
 import type { PluginHost, PluginLogEntry } from "./plugins/index.js";
+import { isDocumentEntry } from "./document-entry.js";
+import { BODY_WAIT_MS, handlePluginRoute, pluginSettingsOf, REQUEST_WAIT_MS, vouchedPlugins, type PluginRouteSettings, type PluginRouteWorld } from "./plugin-routes.js";
 import type { AclRow, Meter, PaletteManifest, Precondition } from "../types.js";
 import { answerMetrics, bothMeters, createRegistry, observeWrites, scopedMeter } from "./metrics.js";
 
@@ -175,6 +178,8 @@ interface BlockEdits {
   wake?: (body: unknown) => Promise<unknown>;
   /** The planet descriptions this world takes edits for. */
   planets: string[];
+  /** The world documents those descriptions, and the world's placements description, are for. */
+  documents: string[];
 }
 
 /**
@@ -266,6 +271,16 @@ export interface WorldConfig {
   owner?: string;
   /** The absolute URL of this world's placements description, vouched for at `.well-known/placement-writes.json`. */
   description?: string;
+  /**
+   * The world documents this world's descriptions are for: each a document's URL, or an origin for every
+   * document on it. The vouching files list them, and a shell uses a visitor's pass here only for a world it
+   * finds among them. A description is a public file any world can name; without this list a world that named
+   * this one's description would have its visitors' passes used here in its own name. Empty: no world is
+   * vouched for, and no shell that checks offers editing.
+   */
+  documents: string[];
+  /** Entries of `documents`, the world's or its plugins', that are not addresses written in full, and so are not listed. */
+  documentsIgnored?: string[];
   /** The room this world's writes are told in (client-hints profile, **The change notice**), and the topic they name. */
   changes?: { address: string; session: string; credential?: string; topic?: string };
   /** The world's own limits; the operator's cap them (limits.ts). */
@@ -275,6 +290,27 @@ export interface WorldConfig {
    * planet's Luanti proxy) dials the bus by this host's name, which loopback never answers.
    */
   bus?: { binds: string[] };
+  /** The world's settings for what visitors reach of its plugins (plugin-routes.ts). */
+  plugins: PluginRouteSettings;
+}
+
+/** The members of a `documents` list that are not addresses written in full, as the operator is told them. */
+function notEntries(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v.filter((d) => typeof d !== "string" || !isDocumentEntry(d)).map((d) => (typeof d === "string" ? d : JSON.stringify(d)));
+}
+
+/**
+ * The folders from `root` down to `file`, ending in the file's own name, or null when `file` is not under
+ * `root`. Both are given as they really are, links followed. A file on another drive or share has no way to it
+ * from `root`: the platform then gives its whole address, which does not begin with `..` and may well have a
+ * folder of any name in it, so that is refused before anything is read from the parts.
+ */
+export function placeUnder(root: string, file: string, p: Pick<typeof import("node:path"), "relative" | "isAbsolute" | "sep"> = { relative, isAbsolute, sep }): string[] | null {
+  const way = p.relative(root, file);
+  if (way === "" || p.isAbsolute(way)) return null;
+  const parts = way.split(p.sep);
+  return parts[0] === ".." ? null : parts;
 }
 
 /**
@@ -286,18 +322,25 @@ export interface WorldConfig {
  */
 export function identityOf(dir: string): WorldConfig {
   const file = join(dir, "worldos.config.json");
-  if (!existsSync(file)) return { issuers: [], planets: [], limits: {} };
-  const c = JSON.parse(readFileSync(file, "utf8")) as { identity?: { issuers?: TrustedIssuer[] }; planets?: unknown; owner?: unknown; description?: unknown; changes?: { address?: unknown; session?: unknown; credential?: unknown; topic?: unknown }; limits?: unknown; bus?: { binds?: unknown } };
+  if (!existsSync(file)) return { issuers: [], planets: [], documents: [], limits: {}, plugins: pluginSettingsOf(undefined, []) };
+  const c = JSON.parse(readFileSync(file, "utf8")) as { identity?: { issuers?: TrustedIssuer[] }; planets?: unknown; documents?: unknown; owner?: unknown; description?: unknown; changes?: { address?: unknown; session?: unknown; credential?: unknown; topic?: unknown }; limits?: unknown; bus?: { binds?: unknown }; plugins?: unknown };
   const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
   const issuers = (c.identity?.issuers ?? []).filter((i) => typeof i?.issuer === "string");
   for (const i of issuers) {
     if (!Array.isArray(i.clients) || i.clients.length === 0) throw new Error(`worldos.config.json: issuer ${i.issuer} names no clients; a token is taken only when issued to one of the world's own clients`);
   }
   const binds = strings(c.bus?.binds);
+  const documents = strings(c.documents).filter(isDocumentEntry);
+  // One list for the world: what may edit it may use its plugins, unless the plugins are given a list of their own.
+  const plugins = pluginSettingsOf(c.plugins, documents);
+  const ignored = [...notEntries(c.documents), ...notEntries((c.plugins as { documents?: unknown } | null | undefined)?.documents)];
   return {
     issuers,
     planets: strings(c.planets),
+    documents,
+    ...(ignored.length > 0 ? { documentsIgnored: ignored } : {}),
     limits: limitsOf(c.limits),
+    plugins,
     ...(binds.length > 0 ? { bus: { binds } } : {}),
     ...(typeof c.owner === "string" && c.owner ? { owner: c.owner } : {}),
     ...(typeof c.description === "string" && c.description ? { description: c.description } : {}),
@@ -312,6 +355,14 @@ export function identityOf(dir: string): WorldConfig {
         }
       : {}),
   };
+}
+
+/**
+ * What a vouching file says: the descriptions this store takes writes for, and for each the documents it is
+ * for. One world's documents are listed under its own descriptions only.
+ */
+export function vouching(descriptions: string[], documents: string[]): { descriptions: string[]; documents: Record<string, string[]> } {
+  return { descriptions, documents: Object.fromEntries(descriptions.map((d) => [d, documents])) };
 }
 
 /**
@@ -353,6 +404,8 @@ export interface OpenWorld {
   labels?: Labels;
   /** The shared library's folder, when the operator gives one. */
   library?: string;
+  /** What the plugin routes need of this world: its settings, its plugins, and how a visitor is known. */
+  pluginRoutes: PluginRouteWorld;
   close(): Promise<void>;
 }
 
@@ -420,14 +473,26 @@ function roomFor(world: OpenWorld, body: unknown): void {
 }
 
 /**
+ * Where a host serving many worlds (`serveWorlds`) puts the writer the host in front of it vouches for, once it has
+ * checked that host's reader credential. A symbol, so no header a client sends can set it.
+ */
+export const VOUCHED_WRITER = Symbol("vouched writer");
+/** A request that may carry a vouched writer. */
+export type VouchedRequest = IncomingMessage & { [VOUCHED_WRITER]?: string };
+
+/**
  * Who a request is, for a world with an owner: the bearer must verify
  * against the world's issuers, and the principal it names is who the op
  * runs as, so the grants table decides what they may do (§5.2). Identity
  * terminates here, at the door. A world with no owner is the open Floor,
- * and every request is its `open-world` principal.
+ * and every request is its `open-world` principal. A writer the host in
+ * front of the store vouches for (VOUCHED_WRITER) is that writer, held to
+ * the same grants.
  */
 async function askerOf(world: OpenWorld, req: IncomingMessage): Promise<Asker> {
   if (!world.config.owner) return { principal: FLOOR_PRINCIPAL };
+  const vouched = (req as VouchedRequest)[VOUCHED_WRITER];
+  if (vouched !== undefined) return { principal: vouched, signedIn: true };
   const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
   const principal = bearer ? await world.edits.verify(bearer) : null;
   if (!principal) throw new WorldOSError("UNAUTHENTICATED", "sign in to edit this world");
@@ -574,12 +639,16 @@ export async function handle(world: OpenWorld, req: IncomingMessage, res: Server
   // The planet descriptions this world takes edits for: a shell signs in and writes only for a planet listed here.
   if (req.method === "GET" && path === ".well-known/planet-writes.json") {
     res.setHeader("access-control-allow-origin", "*");
-    return send(res, 200, { descriptions: edits.planets });
+    return send(res, 200, vouching(edits.planets, edits.documents));
   }
   // The placements description this world is the store for (client-hints profile): a shell writes only for one listed here.
   if (req.method === "GET" && path === ".well-known/placement-writes.json") {
     res.setHeader("access-control-allow-origin", "*");
-    return send(res, 200, { descriptions: world.config.description ? [world.config.description] : [] });
+    // With it, which documents may use the description's plugins, and at which address (plugin-routes.ts).
+    return send(res, 200, {
+      ...vouching(world.config.description ? [world.config.description] : [], world.config.documents),
+      plugins: vouchedPlugins(world.config.description, world.config.plugins),
+    });
   }
   // The world's own picture: anyone reads it, fetched again on each load; only the owner writes it.
   if (path === "picture") {
@@ -614,10 +683,29 @@ export async function handle(world: OpenWorld, req: IncomingMessage, res: Server
     const assets = resolve(world.dir, "assets");
     const file = resolve(assets, decodeURIComponent(path.slice("assets/".length)));
     if (!file.startsWith(assets + sep) || !existsSync(file) || !statSync(file).isFile()) throw new WorldOSError("NOT_FOUND", `no asset at /${path}`);
+    // A file a plugin published (plugins/files.ts): named by the hash of its bytes, so it never changes, and
+    // served as the type the host checked it to be. Nothing else under assets/plugins/ is served at all.
+    // Judged by where the file really is, its folder's name in any case: on a file system that ignores case,
+    // `assets/PLUGINS/…` is the same folder, and must not be served by the looser rule below.
+    const under = placeUnder(realpathSync.native(assets), realpathSync.native(file));
+    if (!under) throw new WorldOSError("NOT_FOUND", `no asset at /${path}`);
+    if (under[0]!.toLowerCase() === "plugins") {
+      const published = under.length === 3 ? PUBLISHED_FILE.exec(under[2]!) : null;
+      if (!published) throw new WorldOSError("NOT_FOUND", `no asset at /${path}`);
+      res.writeHead(200, {
+        "content-type": PUBLISHED_TYPES[published[1]!]!,
+        "content-length": statSync(file).size,
+        "cache-control": "public, max-age=31536000, immutable",
+        "x-content-type-options": "nosniff",
+      });
+      createReadStream(file).pipe(res);
+      return;
+    }
     res.writeHead(200, {
       "content-type": assetType(file),
       "content-length": statSync(file).size,
       "cache-control": "public, max-age=3600",
+      "x-content-type-options": "nosniff",
     });
     createReadStream(file).pipe(res);
     return;
@@ -653,6 +741,9 @@ export async function handle(world: OpenWorld, req: IncomingMessage, res: Server
       return;
     }
   }
+
+  // What visitors reach of the world's plugins.
+  if (await handlePluginRoute(world, world.pluginRoutes, req, res, path, (req as VouchedRequest)[VOUCHED_WRITER])) return;
 
   const block = blockRoute(path);
   if (block) return handleBlockEdit(edits, req, res, block);
@@ -814,6 +905,10 @@ export interface OpenWorldOptions {
   meter?: Meter;
   /** Where one JSON line per write goes. Absent: writes are not logged. */
   log?: (line: string) => void;
+  /** How long a visitor's request waits for a plugin's answer. Default: 5 s. */
+  pluginRequestWaitMs?: number;
+  /** How long a visitor's request body may take to arrive. Default: 10 s. */
+  pluginBodyWaitMs?: number;
 }
 
 /** Opens one world directory: its settings, its core, and its plugins when it has any. */
@@ -841,6 +936,7 @@ export async function openWorld(dir: string, opts: OpenWorldOptions = {}): Promi
   // Loaded only for a world that has plugins, as `node:sqlite` is only for a
   // SQLite store: a world without plugins never loads the broker.
   let plugins: PluginHost | undefined;
+  let told: ChangesNotifier | undefined;
   if (existsSync(join(dir, "plugins"))) {
     const { startPluginHost } = await import("./plugins/index.js");
     plugins = await startPluginHost({
@@ -852,14 +948,32 @@ export async function openWorld(dir: string, opts: OpenWorldOptions = {}): Promi
       ...(limits.plugins !== undefined ? { maxPlugins: limits.plugins } : {}),
       ...(config.bus ? { binds: config.bus.binds } : {}),
       ...(meter ? { meter } : {}),
+      // The room is joined after the plugins start, so it is looked up when something is told.
+      onTold: (plugin, topic, n) => told?.pluginTold(plugin, topic, n),
+      ...(config.plugins.fileBytes !== undefined ? { fileBytes: config.plugins.fileBytes } : {}),
+      ...(config.plugins.dataBytes !== undefined ? { dataBytes: config.plugins.dataBytes } : {}),
     });
   }
 
+  if (config.documentsIgnored) {
+    console.warn(
+      `[worldos] ${dir}: these "documents" entries are ignored: ${config.documentsIgnored.join(", ")}. ` +
+        `Write each as a browser shows it: https, the host in lower case, no port it does not need, no "..", nothing after a #.`,
+    );
+  }
+  // Said once, where an operator looks: without the list, no shell that checks offers editing here.
+  if ((config.description || config.planets.length > 0) && config.documents.length === 0) {
+    console.warn(
+      `[worldos] ${dir}: this world names no documents, so it vouches for no world and shells offer no editing in it. ` +
+        `Add "documents": ["<the world document's URL, or its origin>"] to its worldos.config.json.`,
+    );
+  }
   // A world that trusts no issuer takes no session writes at all.
   const issuers = opts.issuers ?? config.issuers;
   const edits: BlockEdits = {
     verify: issuers.length > 0 ? createBearerVerifier({ issuers }) : async () => null,
     planets: config.planets,
+    documents: config.documents,
     ...(plugins
       ? {
           ask: async (body: unknown) => (await plugins!.client()).request(BLOCK_EDIT_TOPIC, body, BLOCK_EDIT_WAIT_MS),
@@ -879,6 +993,7 @@ export async function openWorld(dir: string, opts: OpenWorldOptions = {}): Promi
         ...(opts.openSocket ? { openSocket: opts.openSocket } : {}),
       })
     : undefined;
+  told = changes;
   return {
     dir,
     wos,
@@ -891,6 +1006,16 @@ export async function openWorld(dir: string, opts: OpenWorldOptions = {}): Promi
     ...(limits.writesPerMinute !== undefined ? { rate: createRateLimiter(limits.writesPerMinute) } : {}),
     ...(labels ? { labels } : {}),
     ...(opts.library ? { library: opts.library } : {}),
+    pluginRoutes: {
+      ...(config.owner ? { owner: config.owner } : {}),
+      settings: config.plugins,
+      ...(plugins ? { plugins } : {}),
+      verify: edits.verify,
+      scopesOf: (asker) => wos.scopesOf(asker),
+      openPrincipal: FLOOR_PRINCIPAL,
+      waitMs: opts.pluginRequestWaitMs ?? REQUEST_WAIT_MS,
+      bodyWaitMs: opts.pluginBodyWaitMs ?? BODY_WAIT_MS,
+    },
     close: async () => {
       changes?.close();
       await plugins?.stop();

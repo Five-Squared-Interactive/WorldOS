@@ -57,7 +57,7 @@ function packagesLoadedBy(body: string): string[] {
       "process.exit(0);",
     ].join("\n"),
   );
-  const out = execFileSync(process.execPath, [script], { encoding: "utf8", stdio: "pipe" });
+  const out = execFileSync(process.execPath, [script], { encoding: "utf8", stdio: "pipe", windowsHide: true });
   const line = out.split("\n").find((l) => l.startsWith("SPECS "));
   expect(line, `no SPECS line:\n${out}`).toBeDefined();
   return JSON.parse(line!.slice(6)) as string[];

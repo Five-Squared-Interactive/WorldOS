@@ -66,14 +66,17 @@ export interface RateLimiter {
   take(now?: number): { ok: true } | { ok: false; retryAfterS: number };
 }
 
-/** A token bucket holding `perMinute` writes, refilling evenly over a minute. */
-export function createRateLimiter(perMinute: number): RateLimiter {
+/**
+ * A token bucket refilling evenly at `perMinute` a minute. It holds a minute's worth unless `holds` says
+ * otherwise: a smaller bucket lets less through at once.
+ */
+export function createRateLimiter(perMinute: number, holds: number = perMinute): RateLimiter {
   const rate = perMinute / 60_000;
-  let tokens = perMinute;
+  let tokens = holds;
   let at = Date.now();
   return {
     take(now = Date.now()) {
-      tokens = Math.min(perMinute, tokens + (now - at) * rate);
+      tokens = Math.min(holds, tokens + (now - at) * rate);
       at = now;
       if (tokens >= 1) {
         tokens -= 1;

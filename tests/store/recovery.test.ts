@@ -95,7 +95,7 @@ async function writeThenKill(
   const script = join(dir, "writer.mjs");
   writeFileSync(script, writerScript(dbPath, count), "utf8");
 
-  const child = spawn(process.execPath, [script], { stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [script], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
 
   const acks: Array<{ seq: number; wid: string }> = [];
   let stderr = "";

@@ -66,7 +66,7 @@ function builtinsLoadedBy(body: string): string[] {
     "utf8",
   );
 
-  const out = execFileSync(process.execPath, [script], { encoding: "utf8", stdio: "pipe" });
+  const out = execFileSync(process.execPath, [script], { encoding: "utf8", stdio: "pipe", windowsHide: true });
   const line = out.split("\n").find((l) => l.startsWith("SPECS "));
   expect(line, `probe printed no SPECS line. stdout:\n${out}`).toBeDefined();
   return JSON.parse(line!.slice(6)) as string[];

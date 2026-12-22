@@ -63,6 +63,7 @@ interface Host {
 async function start(dir: string): Promise<Host> {
   const child = spawn(process.execPath, [BIN, "serve", dir, "--port", "0", "--shutdown-timeout-ms", String(BOUND_MS)], {
     stdio: ["ignore", "pipe", "pipe", "ipc"],
+    windowsHide: true,
   });
   cleanup.push(() => {
     if (child.exitCode === null) child.kill();

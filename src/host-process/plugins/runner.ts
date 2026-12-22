@@ -17,6 +17,9 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import type { PluginContext } from "../../plugin-api/index.js";
 import { connectBus, type BusClient } from "./bus-client.js";
+import type { VisitorContext } from "./visitors.js";
+import { MAX_DATA_BYTES } from "./held.js";
+import { refuse } from "./visitors.js";
 import { topics } from "./wire.js";
 
 export interface StartLine {
@@ -35,7 +38,7 @@ type Level = "debug" | "info" | "warn" | "error";
 const line = (level: Level) => (msg: string, detail?: unknown) =>
   void process.stdout.write(`${JSON.stringify({ level, msg: String(msg), ...(detail === undefined ? {} : { detail }) })}\n`);
 
-function contextFor(start: StartLine, bus: BusClient): PluginContext & { bus: PluginContext["bus"] & { handle: BusClient["handle"] } } {
+function contextFor(start: StartLine, bus: BusClient): PluginContext & VisitorContext & { bus: PluginContext["bus"] & { handle: BusClient["handle"] } } {
   const unsupported = () => Promise.reject(Object.assign(new Error("leases are not offered by this host yet"), { code: "UNSUPPORTED" }));
   return {
     log: { debug: line("debug"), info: line("info"), warn: line("warn"), error: line("error") },
@@ -62,6 +65,24 @@ function contextFor(start: StartLine, bus: BusClient): PluginContext & { bus: Pl
       take: unsupported,
       refresh: unsupported,
       release: unsupported,
+    },
+    requests: {
+      // The host puts a visitor's request on this plugin's own topic, with the principal it worked out.
+      handle: (verb, fn) => bus.handle(topics.pluginRequest(start.name, verb), (body) => fn(body as Parameters<typeof fn>[0])),
+    },
+    visitors: {
+      publish: (topic, body) => bus.request(topics.visitorsPublish, { topic, body }, WORLD_TIMEOUT_MS) as Promise<{ n: number }>,
+    },
+    files: {
+      put: (name, bytes, type) => bus.request(topics.filesPut, { name, type, bytes }, WORLD_TIMEOUT_MS) as ReturnType<VisitorContext["files"]["put"]>,
+    },
+    data: {
+      put: async (name, bytes) => {
+        if (!(bytes instanceof Uint8Array)) throw new TypeError("data is a byte array");
+        // Refused here, with the reason: sent, bytes past the bus's own limit would close this plugin's connection.
+        if (bytes.byteLength > MAX_DATA_BYTES) throw refuse("INVALID_RECORD", `data under one name is at most ${MAX_DATA_BYTES} bytes, not ${bytes.byteLength}`);
+        return bus.request(topics.dataPut, { name, bytes }, WORLD_TIMEOUT_MS) as ReturnType<VisitorContext["data"]["put"]>;
+      },
     },
   };
 }

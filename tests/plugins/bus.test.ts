@@ -83,8 +83,9 @@ describe("the wire convention", () => {
 
   it("refuses a body that would not survive JSON, at the sender", async () => {
     const a = await plugin("a");
-    expect(() => a.publish("t/x", new ArrayBuffer(4))).toThrow(TypeError);
-    expect(() => a.publish("t/x", { data: new Uint8Array(2) })).toThrow(TypeError);
+    // Bytes are carried (files.test.ts); a function, a symbol and a bigint still are not.
+    expect(() => a.publish("t/x", { s: Symbol("x") })).toThrow(TypeError);
+    expect(() => a.publish("t/x", { n: 1n })).toThrow(TypeError);
     expect(() => a.publish("t/x", { f: () => 1 })).toThrow(TypeError);
   });
 });

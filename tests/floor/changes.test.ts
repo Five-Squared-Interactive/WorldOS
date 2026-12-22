@@ -9,7 +9,7 @@
  */
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { decodeFrame, encodeFrame, PROTOCOL_VERSION } from "@fivesqd/worldsync";
 import { serveFloor, type FloorServer } from "../../src/host-process/http.js";
 import { createChangesNotifier, type NoticeSocket } from "../../src/host-process/changes.js";
@@ -157,5 +157,32 @@ describe("the change notice", () => {
     const b = await serve({ changes: { address: "wss://sync.example/", session: "x" } }, sockets);
     await put(b, "bench-1");
     expect(sockets).toHaveLength(0);
+  });
+});
+
+describe("what a plugin tells, told in the room", () => {
+  it("is told up to thirty times a second for one topic, never more, and always ends on the last", () => {
+    const socket = new FakeSocket();
+    const notifier = createChangesNotifier({ address: "wss://sync.example/", session: "garden-changes", description: DESC, openSocket: () => socket, log: () => {} });
+    cleanup.push(() => notifier.close());
+    socket.welcome("garden-changes");
+    // The clock is the test's, so the count is the spacing's and not the machine's.
+    vi.useFakeTimers();
+    try {
+      let n = 0;
+      // A plugin telling far faster than the room is told, for a second.
+      for (let ms = 0; ms < 1000; ms += 2) {
+        notifier.pluginTold("sim", "state", ++n);
+        vi.advanceTimersByTime(2);
+      }
+      vi.advanceTimersByTime(100);
+      const told = socket.submits().filter((s) => s.path === "plugins").map((s) => (s.intent as unknown as { n: number }).n);
+      expect(told.length).toBeGreaterThanOrEqual(28);
+      expect(told.length).toBeLessThanOrEqual(32);
+      expect(told.at(-1)).toBe(n);
+      expect(told).toEqual([...told].sort((a, b) => a - b));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

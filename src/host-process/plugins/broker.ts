@@ -17,13 +17,17 @@
  * - the topic rules of §3.1, including filters checked as filters: `#`
  *   matches `wos/…` without naming it;
  * - a request's `reply_to` must name its own publisher, so a plugin cannot
- *   point replies into another plugin's inbox.
+ *   point replies into another plugin's inbox;
+ * - `wos/plugin/<name>/request/<verb>` carries visitors' requests, with the
+ *   principal the host worked out. Only the host publishes there, and a
+ *   plugin subscribes to its own name's only, so what arrives on it came from
+ *   the host and no other plugin overhears it.
  *
  * aedes closes a client's connection when it refuses one of its publishes.
  */
 import { createServer, type Server } from "node:net";
 import { Aedes } from "aedes";
-import { clientSegment, decode, encodeReply, newId, RESERVED, topics, type Envelope } from "./wire.js";
+import { clientSegment, decode, encodeReply, MAX_MESSAGE_BYTES, newId, RESERVED, topics, withBytes, type Envelope } from "./wire.js";
 
 export interface BrokerOptions {
   /**
@@ -32,6 +36,12 @@ export interface BrokerOptions {
    * string `code` becomes an error reply with that code.
    */
   onWorld(principal: string, verb: string, body: unknown): Promise<unknown>;
+  /**
+   * Answers a plugin's request to another of the host's services,
+   * `wos/host/<service>/<verb>`: `visitors` and `files`. The principal is
+   * the publishing client's, as for `onWorld`. Absent: the host offers none.
+   */
+  onService?(principal: string, service: string, verb: string, body: unknown): Promise<unknown>;
   /** Addresses to listen on. Default: loopback only. */
   binds?: string[];
   /** Default: one the system assigns. */
@@ -70,6 +80,10 @@ export interface PluginBroker {
 }
 
 const PLUGIN = "plugin:";
+/** The host's services a plugin asks beside the world: telling visitors, publishing files, and holding data. */
+const SERVICES = new Set(["visitors", "files", "data"]);
+/** The services whose requests carry bytes. */
+const CARRY_BYTES = new Set(["files", "data"]);
 const HOST = "host:";
 
 type Client = { id: string; close?: () => void };
@@ -115,9 +129,11 @@ export async function startBroker(o: BrokerOptions): Promise<PluginBroker> {
     if (!client) return done(null);
     if (packet.topic.startsWith("$")) return done(new Error("$ topics are the broker's"));
     if (packet.retain) return done(new Error("retained messages are not offered"));
+    // Before it is parsed: a message past the limit costs the host nothing more than having received it.
+    if ((packet.payload as Buffer).length > MAX_MESSAGE_BYTES) return done(new Error(`a message is at most ${MAX_MESSAGE_BYTES} bytes`));
     let env: Envelope;
     try {
-      env = decode(packet.payload as Buffer);
+      env = decode(packet.payload as Buffer, false);
     } catch {
       return done(new Error("the plugin bus carries JSON envelopes"));
     }
@@ -139,6 +155,11 @@ export async function startBroker(o: BrokerOptions): Promise<PluginBroker> {
         void answerWorld(client.id, segments[3]!, env);
         return;
       }
+      if (segments[1] === "host" && SERVICES.has(segments[2]!) && segments.length === 4 && env.kind === "request") {
+        done(null);
+        void answerService(client.id, segments[2]!, segments[3]!, env);
+        return;
+      }
       return done(new Error(`${packet.topic} is the host's`));
     }
     done(null);
@@ -148,6 +169,19 @@ export async function startBroker(o: BrokerOptions): Promise<PluginBroker> {
     let payload: Buffer;
     try {
       payload = encodeReply(env.id, { ok: true, body: await o.onWorld(principal, verb, env.body) });
+    } catch (e) {
+      const code = typeof (e as { code?: unknown }).code === "string" ? (e as { code: string }).code : "HOST_ERROR";
+      payload = encodeReply(env.id, { ok: false, error: { code, message: (e as Error).message ?? String(e) } });
+    }
+    broker.publish({ cmd: "publish", topic: env.reply_to, payload, qos: 0, retain: false, dup: false }, () => {});
+  }
+
+  async function answerService(principal: string, service: string, verb: string, env: Extract<Envelope, { kind: "request" }>): Promise<void> {
+    let payload: Buffer;
+    try {
+      if (!o.onService) throw Object.assign(new Error(`${service}/${verb} is not offered by this host`), { code: "UNSUPPORTED" });
+      // A file's bytes, and data's, are read as bytes; what is told to visitors stays the JSON it was sent as.
+      payload = encodeReply(env.id, { ok: true, body: await o.onService(principal, service, verb, CARRY_BYTES.has(service) ? withBytes(env.body) : env.body) });
     } catch (e) {
       const code = typeof (e as { code?: unknown }).code === "string" ? (e as { code: string }).code : "HOST_ERROR";
       payload = encodeReply(env.id, { ok: false, error: { code, message: (e as Error).message ?? String(e) } });
@@ -212,6 +246,8 @@ function mayPluginSubscribe(clientId: string, filter: string): boolean {
     if (s[1] === "reply" && s.length === 4 && s[2] === me && (s[3] === "+" || /^[a-z0-9]+$/.test(s[3]!))) return true;
     if (s[1] === "host" && s.length === 4 && s[2] === "stop" && s[3] === name) return true;
     if (s[1] === "host" && s.length === 4 && s[2] === "ready" && (s[3] === "+" || /^[a-z0-9-]+$/.test(s[3]!))) return true;
+    // Visitors' requests to this plugin, and to no other: every verb, or one.
+    if (s[1] === "plugin" && s.length === 5 && s[2] === name && s[3] === "request" && (s[4] === "+" || /^[a-z0-9-]+$/.test(s[4]!))) return true;
     return false;
   }
   // A wildcard first segment matches `wos/…` without naming it.

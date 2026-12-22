@@ -8,9 +8,11 @@
  *
  * - The start line, secrets included, goes on stdin, never in the
  *   environment, and stdin stays open: the runner exits when it closes.
- * - It is started in a process group of its own (`detached`), so the whole
- *   tree can be killed on Linux and macOS, and so a console Ctrl+C on
- *   Windows does not reach every plugin at once and read as N crashes.
+ * - It is set apart from the host (`runtimeSpawnOptions`): a process group
+ *   of its own on Linux and macOS, so the whole tree can be killed; a
+ *   hidden console of its own on Windows, so a console Ctrl+C does not
+ *   reach every plugin at once and read as N crashes, and neither the
+ *   plugin nor anything it starts opens a window.
  * - The polite stop goes over the bus, because a Node child on Windows
  *   receives no SIGTERM it can handle. After the grace period the whole
  *   tree is killed: the process group, or `taskkill /T` on Windows.
@@ -22,6 +24,7 @@ import type { PluginBroker } from "./broker.js";
 import type { BusClient } from "./bus-client.js";
 import type { LoadedPlugin } from "./manifest.js";
 import type { RestartPolicy } from "./restart-policy.js";
+import { venvDir, venvPython } from "./python-env.js";
 import type { StartLine } from "./runner.js";
 import { newId, topics } from "./wire.js";
 
@@ -38,6 +41,9 @@ export interface SupervisorDeps {
   broker: PluginBroker;
   hostClient: () => Promise<BusClient>;
   runner: string;
+  /** The `process:python` runner, and the world directory its plugins' environments are kept under. */
+  pythonRunner: string;
+  worldDir: string;
   dataDir: string;
   policy: RestartPolicy;
   log: (e: PluginLogEntry) => void;
@@ -103,8 +109,14 @@ export class PluginProcess {
   }
 
   private spawnRuntime(): ChildProcess {
-    const opts: SpawnOptions = { cwd: this.d.dataDir, stdio: ["pipe", "pipe", "pipe"], detached: true, windowsHide: true, env: process.env };
+    const opts: SpawnOptions = { cwd: this.d.dataDir, stdio: ["pipe", "pipe", "pipe"], ...runtimeSpawnOptions(process.platform), env: pluginEnvironment(this.p.env) };
     if (this.p.manifest.runtime === "process:node") return spawn(process.execPath, [this.d.runner], opts);
+    if (this.p.manifest.runtime === "process:python") {
+      // The plugin's own interpreter, by its full path, never one found by name. `-I` leaves out the
+      // environment's PYTHON* variables, the user's site directory and the working directory, so the
+      // plugin imports from its own environment and nowhere else; `-u` keeps its log lines unbuffered.
+      return spawn(venvPython(venvDir(this.d.worldDir, this.p.name)), ["-I", "-u", this.d.pythonRunner], opts);
+    }
     // process:binary. A Windows batch file cannot be spawned without a shell,
     // and through cmd.exe it cannot be detached either: measured, a detached
     // cmd.exe exits 1 at once with no output. So a batch plugin runs in the
@@ -181,6 +193,44 @@ export class PluginProcess {
     if (!exited) await this.exited;
     child.stdin?.end();
   }
+}
+
+/**
+ * What a program needs of the host's environment to run at all: where to find programs and temporary
+ * files, the user's home, the locale and the time zone.
+ */
+const BASE_ENVIRONMENT = new Set(["PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LANG", "LC_ALL", "LC_CTYPE", "TZ"]);
+
+/**
+ * The environment a plugin's process starts with: the short list above, and the variables the operator
+ * names for that plugin. Not the host's whole environment, which may hold credentials meant for the host
+ * alone. This keeps secrets from being handed over by default; it does not confine the plugin, which runs
+ * as the host's own user and can read whatever that user can.
+ */
+export function pluginEnvironment(named: readonly string[], from: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const wanted = new Set(named.map((n) => n.toUpperCase()));
+  const out: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(from)) {
+    // Windows names its variables in any case (`Path`), so they are compared in one.
+    const upper = name.toUpperCase();
+    if (value !== undefined && (BASE_ENVIRONMENT.has(upper) || wanted.has(upper))) out[name] = value;
+  }
+  return out;
+}
+
+/**
+ * How a plugin's process is set apart from the host's.
+ *
+ * Elsewhere than Windows it leads a process group of its own, so its whole tree is ended at once and a
+ * Ctrl+C at the host's terminal reaches the host alone.
+ *
+ * On Windows it is given a hidden console of its own instead. That keeps the host's Ctrl+C from it just the
+ * same, and whatever the plugin starts inherits the hidden console. Detached, it would have no console at
+ * all, and each console program it started would be given a new, visible window on the operator's screen:
+ * the launcher in a Python environment starts the real interpreter that way. The tree is ended by id there.
+ */
+export function runtimeSpawnOptions(platform: NodeJS.Platform): { windowsHide: true; detached: boolean } {
+  return { windowsHide: true, detached: platform !== "win32" };
 }
 
 /** Kill a process and everything it started. */

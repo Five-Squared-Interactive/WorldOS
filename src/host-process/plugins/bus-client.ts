@@ -133,7 +133,13 @@ export async function connectBus(o: { url: string; username: string; password: s
     },
     request(topic, body, timeoutMs = DEFAULT_TIMEOUT_MS) {
       const id = newId();
-      const payload = encodeRequest(id, topics.reply(o.username, id), body);
+      let payload: Buffer;
+      try {
+        payload = encodeRequest(id, topics.reply(o.username, id), body);
+      } catch (e) {
+        // A body the bus cannot carry fails the request, as any other failure of it does.
+        return Promise.reject(e instanceof Error ? e : new Error(String(e)));
+      }
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(id);
